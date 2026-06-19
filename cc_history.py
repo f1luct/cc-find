@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""cc-find — 按真实目录树浏览 Claude Code 历史对话，选中后打印 resume 命令。
+"""cc-history — browse Claude Code conversation history as a directory tree.
 
-用法:
-    cc-find [起始目录]         # 交互式 TUI，默认从当前目录开始
-    cc-find --dump [目录]      # 非交互：打印某目录下会看到的内容（调试用）
-    cc-find --reindex          # 强制重建缓存
-    （或直接 python cc_find.py ...）
+Claude Code stores each conversation under the directory it was started in.
+This tool reads those logs (~/.claude/projects/*/*.jsonl), reconstructs the
+real directory tree from each message's recorded cwd, and lets you navigate it
+to find and resume past conversations.
 
-数据来源: ~/.claude/projects/<编码目录>/<session-id>.jsonl
-每条消息都记录了真实 cwd，据此还原出目录树。
-跨平台：Windows / macOS / Linux 通用（按键读取与剪贴板按平台适配）。
+Usage:
+    cc-history [dir]        interactive TUI, starting from dir (default: cwd)
+    cc-history --dump dir   print what would be shown for dir (non-interactive)
+    cc-history --reindex    rebuild the cache
+
+Single file, no third-party dependencies. Works on Windows, macOS and Linux.
 """
 import json
 import os
@@ -20,36 +22,34 @@ import unicodedata
 
 HOME = os.path.expanduser("~")
 PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
-CACHE_FILE = os.path.join(HOME, ".claude", ".cc-find-cache.json")
+CACHE_FILE = os.path.join(HOME, ".claude", ".cc-history-cache.json")
 
-# ---------- 数据层：扫描 + 增量缓存 ----------
-
-def _norm(p):
-    """归一化路径用于比较（Windows 不区分大小写）。"""
-    return os.path.normcase(os.path.normpath(p))
-
+# ---------- data layer: scan + incremental cache ----------
 
 def _relative_time(ts):
-    """把时间戳转成 '3 周前' 这样的相对描述。"""
+    """Turn a timestamp into a relative string like '3 weeks ago'."""
     diff = time.time() - ts
     if diff < 60:
-        return "刚刚"
+        return "just now"
     if diff < 3600:
-        return f"{int(diff / 60)} 分钟前"
+        return f"{int(diff // 60)} min ago"
     if diff < 86400:
-        return f"{int(diff / 3600)} 小时前"
-    days = diff / 86400
+        return f"{int(diff // 3600)} hr ago"
+    days = int(diff // 86400)
     if days < 7:
-        return f"{int(days)} 天前"
+        return f"{days} day{'s' if days != 1 else ''} ago"
     if days < 30:
-        return f"{int(days / 7)} 周前"
+        weeks = days // 7
+        return f"{weeks} week{'s' if weeks != 1 else ''} ago"
     if days < 365:
-        return f"{int(days / 30)} 个月前"
-    return f"{int(days / 365)} 年前"
+        months = days // 30
+        return f"{months} month{'s' if months != 1 else ''} ago"
+    years = days // 365
+    return f"{years} year{'s' if years != 1 else ''} ago"
 
 
 def _extract_text(content):
-    """从 message.content 抽出纯文本（content 可能是 str 或 block 数组）。"""
+    """Pull plain text out of message.content (a str or a list of blocks)."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -72,10 +72,11 @@ def _is_junk(text):
 
 
 def parse_file(path):
-    """读取单个 jsonl，抽取元数据。用子串预判避免对每行都做 json 解析。"""
+    """Read one jsonl and extract metadata. Substring pre-checks avoid parsing
+    every line as JSON (some transcripts are tens of MB)."""
     cwd = None
-    title = None       # 用户 /rename 的标题（custom-title）
-    ai_title = None    # Claude 自动生成的标题（ai-title），即 /resume 显示的那个
+    title = None       # user's /rename title (custom-title)
+    ai_title = None    # Claude's generated title (ai-title) — what /resume shows
     preview = None
     msgs = 0
     try:
@@ -90,14 +91,14 @@ def parse_file(path):
                     try:
                         ct = json.loads(line).get("customTitle")
                         if ct:
-                            title = ct  # 取最后一个 rename
+                            title = ct  # keep the last rename
                     except Exception:
                         pass
                 if '"aiTitle"' in line:
                     try:
                         at = json.loads(line).get("aiTitle")
                         if at:
-                            ai_title = at  # 取最后一个
+                            ai_title = at  # keep the last one
                     except Exception:
                         pass
                 if '"type":"user"' in line or '"type": "user"' in line:
@@ -119,7 +120,7 @@ def parse_file(path):
 
 
 def build_index(force=False):
-    """返回 session 记录列表，使用按 mtime 的增量缓存。"""
+    """Return a list of session records, using an mtime-keyed incremental cache."""
     cache = {}
     if not force and os.path.exists(CACHE_FILE):
         try:
@@ -150,7 +151,7 @@ def build_index(force=False):
                     ent = {"mtime": mtime, **meta}
                     cache[path] = ent
                 if not ent.get("cwd"):
-                    continue  # 无法定位到目录，跳过
+                    continue  # can't place it in the tree, skip
                 records.append({
                     "sid": name[:-len(".jsonl")],
                     "cwd": ent["cwd"],
@@ -162,7 +163,7 @@ def build_index(force=False):
                     "path": path,
                 })
 
-    # 清理已删除的文件
+    # drop entries for files that no longer exist
     for p in list(cache.keys()):
         if p not in seen_paths:
             del cache[p]
@@ -174,62 +175,61 @@ def build_index(force=False):
     return records
 
 
-# ---------- 视图层：把记录组织成某目录下的列表 ----------
+# ---------- view layer: organize records under a directory ----------
 
 def build_items(current, records):
-    """返回当前目录下要展示的条目：上级、子目录(带递归计数)、本目录的 chat。"""
-    here = []            # 本目录的 chat
-    child_counts = {}    # 子目录名 -> [递归 chat 数, 代表性原始全路径]
+    """Build the rows shown for `current`: up, child dirs (recursive counts),
+    and the conversations started in `current` itself."""
+    here = []            # conversations in this directory
+    child_counts = {}    # child name -> [recursive count, representative full path]
     for r in records:
-        cwd = r["cwd"]
         try:
-            rel = os.path.relpath(cwd, current)
+            rel = os.path.relpath(r["cwd"], current)
         except ValueError:
-            continue  # 不同盘符
+            continue  # different drive (Windows)
         if rel == ".":
             here.append(r)
         elif not rel.startswith(".."):
             child = rel.split(os.sep)[0]
-            full = os.path.join(current, child)
             if child not in child_counts:
-                child_counts[child] = [0, full]
+                child_counts[child] = [0, os.path.join(current, child)]
             child_counts[child][0] += 1
 
     items = []
     parent = os.path.dirname(current)
     if parent and parent != current:
-        items.append({"kind": "up", "label": ".. (返回上级)", "payload": parent})
+        items.append({"kind": "up", "label": ".. (up)", "payload": parent})
 
     for child in sorted(child_counts, key=str.lower):
         cnt, full = child_counts[child]
         items.append({
             "kind": "dir",
-            "label": f"[+] {child}{os.sep}   ({cnt} 个对话)",
+            "label": f"[+] {child}{os.sep}   ({cnt} chats)",
             "payload": full,
         })
 
     for r in sorted(here, key=lambda x: x["mtime"], reverse=True):
-        # 标题优先级：用户改名 > Claude 自动标题 > 首条消息 > 会话 id
+        # title priority: user rename > Claude's auto title > first message > id
         title = r["title"] or r["ai_title"] or r["preview"] or r["sid"]
-        meta = f'{_pad(_relative_time(r["mtime"]), 7)} · {r["msgs"]} 条消息'
+        meta = f'{_pad(_relative_time(r["mtime"]), 13)} · {r["msgs"]} msgs'
         items.append({
             "kind": "chat",
-            "label": f"{_pad(title, 48)}  ·  {meta}",
+            "label": f"{_pad(title, 44)}  ·  {meta}",
             "payload": r["sid"],
             "rec": r,
         })
     return items
 
 
-# ---------- 展示宽度工具 ----------
+# ---------- display-width helpers ----------
 
 def _disp_width(s):
-    """字符串的终端显示宽度（CJK 字符算 2 格）。"""
+    """Terminal display width (CJK characters count as 2 cells)."""
     return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
 
 
 def _truncate(s, maxw):
-    """按显示宽度截断（CJK 字符算 2 格），避免超宽换行导致的闪烁/错位。"""
+    """Truncate by display width (CJK = 2 cells) to avoid wrap-induced flicker."""
     w = 0
     out = []
     for c in s:
@@ -242,15 +242,15 @@ def _truncate(s, maxw):
 
 
 def _pad(s, width):
-    """截断到 width 显示宽度后用空格补齐，用于列对齐（兼容 CJK 双宽）。"""
+    """Truncate to `width` display cells, then pad with spaces (CJK-aware)."""
     s = _truncate(s, width)
     return s + " " * (width - _disp_width(s))
 
 
-# ---------- 交互层：自带 TUI（ANSI，无外部依赖；按键/剪贴板按平台适配） ----------
+# ---------- interactive TUI (ANSI; key input & clipboard adapt per platform) ----------
 
 def read_key():
-    """读取一个按键，归一化成 UP/DOWN/LEFT/RIGHT/ENTER/ESC/BACKSPACE 或单字符。"""
+    """Read one key, normalized to UP/DOWN/LEFT/RIGHT/ENTER/ESC/BACKSPACE or a char."""
     if os.name == "nt":
         return _read_key_windows()
     return _read_key_unix()
@@ -259,9 +259,11 @@ def read_key():
 def _read_key_windows():
     import msvcrt
     ch = msvcrt.getwch()
-    if ch in ("\x00", "\xe0"):  # 方向键等特殊键的前缀
+    if ch in ("\x00", "\xe0"):  # prefix for arrows and other special keys
         ch2 = msvcrt.getwch()
         return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(ch2, "OTHER")
+    if ch == "\x03":            # Ctrl-C
+        return "ESC"
     if ch == "\r":
         return "ENTER"
     if ch == "\x1b":
@@ -281,17 +283,20 @@ def _read_key_unix():
         tty.setraw(fd)
         ch = os.read(fd, 1).decode("utf-8", "ignore")
         if ch == "\x1b":
-            # 可能是方向键转义序列 ESC [ X；非阻塞读后续字节以区分裸 ESC
-            if select.select([fd], [], [], 0.002)[0]:
+            # Could be a bare ESC or an arrow-key escape sequence (ESC [ X / ESC O X).
+            # Peek for following bytes with a tiny timeout to tell them apart.
+            if select.select([fd], [], [], 0.003)[0]:
                 seq = os.read(fd, 1).decode("utf-8", "ignore")
-                if seq in ("[", "O") and select.select([fd], [], [], 0.002)[0]:
+                if seq in ("[", "O") and select.select([fd], [], [], 0.003)[0]:
                     code = os.read(fd, 1).decode("utf-8", "ignore")
                     return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}.get(code, "OTHER")
                 return "OTHER"
             return "ESC"
+        if ch == "\x03":            # Ctrl-C
+            return "ESC"
         if ch in ("\r", "\n"):
             return "ENTER"
-        if ch in ("\x7f", "\x08"):
+        if ch in ("\x7f", "\x08"):  # DEL / Backspace
             return "BACKSPACE"
         return ch
     finally:
@@ -299,15 +304,16 @@ def _read_key_unix():
 
 
 def render(current, items, idx):
-    """单次缓冲写入：光标回到左上角逐行覆盖（行尾 \\x1b[K 擦除残留），不全屏清屏，所以不闪。"""
+    """One buffered write: cursor home, overwrite line by line (each ends with
+    \\x1b[K to erase leftovers), no full-screen clear — so it doesn't flicker."""
     cols = shutil.get_terminal_size((100, 30)).columns
     lines = [
-        f"\x1b[1;36mcc-find\x1b[0m  当前目录: \x1b[33m{_truncate(current, max(10, cols - 12))}\x1b[0m",
-        "\x1b[90m↑/↓(j/k) 移动 · Enter 进入/打开 · ←/u/Backspace 上级 · q/Esc 退出\x1b[0m",
+        f"\x1b[1;36mcc-history\x1b[0m  \x1b[33m{_truncate(current, max(10, cols - 14))}\x1b[0m",
+        "\x1b[90m↑/↓ (j/k) move · Enter open · ←/u/Backspace up · q/Esc quit\x1b[0m",
         "\x1b[90m" + "-" * min(70, cols - 1) + "\x1b[0m",
     ]
     if not items:
-        lines.append("  (此目录下没有对话)")
+        lines.append("  (no conversations here)")
     for i, it in enumerate(items):
         marker = ">" if i == idx else " "
         text = _truncate(f" {marker} {it['label']}", cols - 1)
@@ -320,7 +326,8 @@ def render(current, items, idx):
 
 
 def copy_to_clipboard(text):
-    """复制到系统剪贴板，按平台选用对应命令。失败返回 False（不影响主流程）。"""
+    """Copy to the system clipboard using the platform's tool. Returns False on
+    failure (the command is printed regardless, so this is best-effort)."""
     import subprocess
     try:
         if os.name == "nt":
@@ -329,7 +336,7 @@ def copy_to_clipboard(text):
         if sys.platform == "darwin":
             subprocess.run("pbcopy", input=text.encode("utf-8"), check=True)
             return True
-        # Linux：依次尝试 Wayland / X11 常见工具
+        # Linux: try Wayland then X11 tools
         for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
             try:
                 subprocess.run(cmd, input=text.encode("utf-8"), check=True)
@@ -342,13 +349,16 @@ def copy_to_clipboard(text):
 
 
 def tui(start_dir):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("cc-history needs an interactive terminal. Try --dump to inspect non-interactively.")
+        return
     if os.name == "nt":
-        os.system("")  # 在 Windows 10+ 上启用 ANSI 转义（Unix 终端原生支持）
+        os.system("")  # enable ANSI escapes on Windows 10+ (native on Unix)
     records = build_index()
     current = os.path.abspath(start_dir)
     idx = 0
     result = None
-    sys.stdout.write("\x1b[2J\x1b[H\x1b[?25l")  # 清屏一次 + 隐藏光标
+    sys.stdout.write("\x1b[2J\x1b[H\x1b[?25l")  # clear once + hide cursor
     sys.stdout.flush()
     try:
         while True:
@@ -379,30 +389,30 @@ def tui(start_dir):
                     result = it["rec"]
                     break
     finally:
-        sys.stdout.write("\x1b[?25h\x1b[2J\x1b[H")  # 恢复光标 + 清屏
+        sys.stdout.write("\x1b[?25h\x1b[2J\x1b[H")  # restore cursor + clear
         sys.stdout.flush()
 
     if result:
         r = result
         cmd = f'claude --dangerously-skip-permissions --resume {r["sid"]}'
-        print("\x1b[1;32m已选择对话:\x1b[0m")
-        print(f'  标题 : {r["title"] or r["ai_title"] or "(未命名)"}')
-        print(f'  目录 : {r["cwd"]}')
-        print(f'  预览 : {r["preview"] or ""}')
+        print("\x1b[1;32mSelected:\x1b[0m")
+        print(f'  title   : {r["title"] or r["ai_title"] or "(untitled)"}')
+        print(f'  dir     : {r["cwd"]}')
+        print(f'  preview : {r["preview"] or ""}')
         print()
-        print("\x1b[1m复制下面的命令回车执行即可恢复:\x1b[0m\n")
+        print("\x1b[1mRun this to resume:\x1b[0m\n")
         print(f"  \x1b[36m{cmd}\x1b[0m\n")
         if copy_to_clipboard(cmd):
-            print("\x1b[90m(已复制到剪贴板)\x1b[0m")
+            print("\x1b[90m(copied to clipboard)\x1b[0m")
 
 
-# ---------- 调试 / 入口 ----------
+# ---------- debug / entry point ----------
 
 def dump(start_dir):
     records = build_index()
     current = os.path.abspath(start_dir)
-    print(f"== 共索引到 {len(records)} 个对话 ==")
-    print(f"== 当前目录: {current} ==")
+    print(f"== indexed {len(records)} conversations ==")
+    print(f"== directory: {current} ==")
     for it in build_items(current, records):
         print(f"[{it['kind']:4}] {it['label']}")
 
@@ -411,7 +421,7 @@ def main():
     args = sys.argv[1:]
     if args and args[0] == "--reindex":
         recs = build_index(force=True)
-        print(f"已重建索引，共 {len(recs)} 个对话。")
+        print(f"Reindexed {len(recs)} conversations.")
         return
     if args and args[0] == "--dump":
         dump(args[1] if len(args) > 1 else os.getcwd())

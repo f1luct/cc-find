@@ -3,13 +3,13 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cc-find"
+name = "cc-history"
 version = "0.1.0"
-description = "按真实目录树浏览 Claude Code 历史对话，选中后打印 resume 命令"
+description = "Browse Claude Code conversation history as a directory tree and resume any session"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
-keywords = ["claude-code", "cli", "tui", "conversation", "resume", "history"]
+keywords = ["claude-code", "cli", "tui", "conversation", "history", "resume"]
 classifiers = [
     "Environment :: Console",
     "License :: OSI Approved :: MIT License",
@@ -17,8 +17,11 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 
+[project.urls]
+Homepage = "https://github.com/f1luct/cc-history"
+
 [project.scripts]
-cc-find = "cc_find:main"
+cc-history = "cc_history:main"
 
 [tool.setuptools]
-py-modules = ["cc_find"]
+py-modules = ["cc_history"]
